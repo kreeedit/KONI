@@ -103,6 +103,20 @@ PREFIX = {
 P_EXACT = "http://www.w3.org/2004/02/skos/core#exactMatch"
 P_ID = "http://purl.org/dc/terms/identifier"
 P_HASPART = "http://purl.org/dc/terms/hasPart"
+P_BIBCITE = "http://purl.org/dc/terms/bibliographicCitation"
+
+# A work's curated/overlay provenance tier (set in data/local/supplement.json).
+# 'restricted:*' is firewalled out of every published artifact; these stay local.
+PUBLISHABLE_WORK_TIERS = {"local:curated"}
+
+
+def _work_publishable(w):
+    src = w.get("source")
+    if isinstance(src, str) and src.startswith("restricted:"):
+        return False
+    if w.get("cts_confirmed"):
+        return True
+    return src in PUBLISHABLE_WORK_TIERS
 
 
 def _viaf_curie(v):
@@ -228,10 +242,19 @@ def build_graph(canon, wikidata):
 
 
 def nt_lines(canon, wikidata):
-    """Safe cross-reference subset as N-Triples (public URIs only)."""
+    """Build the two publishable N-Triples graphs, with the restricted firewall.
+
+    Returns (links, editions):
+      links    - CC0 cross-reference subset: identifiers + skos:exactMatch to
+                 Wikidata / VIAF / Scaife (public URIs only).
+      editions - source-edition citations: open TEI editions (CC BY-SA) plus
+                 your own local:curated entries. Kept in a separate file so the
+                 two licences never mix.
+    Works whose source tier is 'restricted:*' appear in NEITHER graph.
+    """
     lit = lambda s: __import__("json").dumps(s, ensure_ascii=False)
     iri = lambda u: "<" + u + ">"
-    out = []
+    links, editions = [], []
     for aid, a in sorted(canon.items()):
         au = PREFIX["koni"] + aid
         emitted_author = False
@@ -244,20 +267,22 @@ def nt_lines(canon, wikidata):
             if vc:
                 matches.append(vc)
         for m in _dedupe(matches):
-            out.append(f"{iri(au)} {iri(P_EXACT)} {iri(_expand(m))} .")
+            links.append(f"{iri(au)} {iri(P_EXACT)} {iri(_expand(m))} .")
             emitted_author = True
         if emitted_author:
-            out.append(f"{iri(au)} {iri(P_ID)} {lit('tlg' + aid)} .")
+            links.append(f"{iri(au)} {iri(P_ID)} {lit('tlg' + aid)} .")
         for wid, w in sorted((a.get("works") or {}).items()):
-            if not w.get("cts_confirmed"):
-                continue
+            if not _work_publishable(w):
+                continue                       # firewall: restricted stays local
             urn = w.get("cts_urn") or f"urn:cts:greekLit:tlg{aid}.tlg{wid}"
             wu = PREFIX["koni"] + f"{aid}.{wid}"
-            su = SCAIFE.format(urn=urn)
-            out.append(f"{iri(au)} {iri(P_HASPART)} {iri(wu)} .")
-            out.append(f"{iri(wu)} {iri(P_EXACT)} {iri(su)} .")
-            out.append(f"{iri(wu)} {iri(P_ID)} {lit(urn)} .")
-    return out
+            links.append(f"{iri(au)} {iri(P_HASPART)} {iri(wu)} .")
+            links.append(f"{iri(wu)} {iri(P_ID)} {lit(urn)} .")
+            if w.get("cts_confirmed"):
+                links.append(f"{iri(wu)} {iri(P_EXACT)} {iri(SCAIFE.format(urn=urn))} .")
+            if w.get("edition"):
+                editions.append(f"{iri(wu)} {iri(P_BIBCITE)} {lit(w['edition'])} .")
+    return links, editions
 
 
 def main():
@@ -266,8 +291,9 @@ def main():
                     help="output JSON-LD path (default: data/canon.jsonld)")
     ap.add_argument("--links", nargs="?", const=str(common.DATA / "canon-links.nt"),
                     default=None,
-                    help="also write the safe cross-reference graph as N-Triples "
-                         "(default path: data/canon-links.nt)")
+                    help="also write the publishable graphs as N-Triples: the CC0 "
+                         "cross-reference subset (default data/canon-links.nt) and, "
+                         "alongside it, data/canon-editions.nt")
     args = ap.parse_args()
 
     if not common.CANON_JSON.exists():
@@ -295,9 +321,17 @@ def main():
                f"Wikidata/VIAF exactMatch.")
 
     if args.links:
-        lines = nt_lines(canon, wikidata)
-        Path(args.links).write_text("\n".join(lines) + "\n", encoding="utf-8")
-        common.log(f"Wrote {args.links}: {len(lines)} triples (safe cross-reference subset).")
+        links, editions = nt_lines(canon, wikidata)
+        hdr_links = ("# KONI cross-reference graph (CC0): koni / Scaife <-> "
+                     "Wikidata / VIAF identifiers only.\n")
+        Path(args.links).write_text(hdr_links + "\n".join(links) + "\n", encoding="utf-8")
+        common.log(f"Wrote {args.links}: {len(links)} triples (CC0 cross-reference subset).")
+
+        ed_path = Path(args.links).with_name("canon-editions.nt")
+        hdr_ed = ("# KONI edition citations: open TEI editions (CC BY-SA) + your "
+                  "local:curated entries. Restricted-tier sources are excluded.\n")
+        ed_path.write_text(hdr_ed + "\n".join(editions) + "\n", encoding="utf-8")
+        common.log(f"Wrote {ed_path}: {len(editions)} edition citations (publishable).")
 
 
 if __name__ == "__main__":
