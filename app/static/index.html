@@ -7,15 +7,15 @@
 <meta name="description" content="KONI (Koiné Online Nexus of Integration) — an open Canon reader.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Cardo:ital@0;1&family=Noto+Serif+Greek&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Cardo:ital,wght@0,400;0,700;1,400&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body data-theme="light">
 <header class="topbar">
-  <a class="brand" href="#/">KONI <span class="brand-sub">Koiné Online Nexus of Integration</span></a>
+  <a class="brand" href="#/">Koni</a>
   <nav class="top-nav">
-    <a href="#/">Search</a>
-    <a href="#/compare">Text reuse</a>
+    <a href="#/" data-nav="search">Search</a>
+    <a href="#/compare" data-nav="compare">Text reuse</a>
   </nav>
   <div class="top-actions">
     <button class="icon-btn" id="font-dec" title="Smaller font" aria-label="Smaller font">A−</button>
@@ -30,7 +30,8 @@
 <div id="toast" class="toast" hidden></div>
 
 <footer class="footer">
-  KONI (Koiné Online Nexus of Integration) — an open TLG canon. Data: TLG, Perseus CTS, Wikidata (P3576), bcdavasconcelos.
+  <span class="footer-name">KONI — Koiné Online Nexus of Integration</span>
+  <span class="footer-src">an open TLG canon · TLG, Perseus CTS, Wikidata (P3576), bcdavasconcelos</span>
 </footer>
 
 <script src="/static/app.js"></script>

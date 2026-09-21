@@ -40,7 +40,13 @@
                   "type": "string",
                   "pattern": "^urn:cts:greekLit:tlg[0-9]{4}\\.tlg[0-9]{3}$"
                 },
-                "cts_confirmed": { "type": "boolean" }
+                "cts_confirmed": { "type": "boolean" },
+                "source": {
+                  "description": "Work-level provenance TIER (scalar), e.g. 'local:curated' or 'restricted:*'. Deliberately a string, NOT an array like the author-level 'source' key. The pattern mirrors build_jsonld.PUBLISHABLE_WORK_TIERS plus the restricted:* firewall prefix, so a misspelt tier fails LOUDLY at validation time instead of silently slipping past check_no_restricted.py.",
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "^(local:curated|restricted:.+)$"
+                }
               }
             }
           },

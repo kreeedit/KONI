@@ -62,6 +62,11 @@ function route() {
   if (queryPart) queryPart.split("&").forEach((kv) => {
     const [k, v] = kv.split("="); q[k] = decodeURIComponent(v || "");
   });
+  // Mark the current section in the masthead nav before dispatching (the
+  // render functions below return early, so this cannot live at the end).
+  const nav = parts[0] === "compare" ? "compare" : "search";
+  document.querySelectorAll(".top-nav a").forEach((a) =>
+    a.classList.toggle("active", a.dataset.nav === nav));
   if (parts[0] === "author" && parts[1]) return renderAuthor(parts[1]);
   if (parts[0] === "read" && parts[1] && parts[2]) return renderReader(parts[1], parts[2], parts[3] | 0);
   if (parts[0] === "compare") return renderCompare(q);
