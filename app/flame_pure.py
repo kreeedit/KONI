@@ -52,6 +52,55 @@ def _strip_milestones(text: str) -> str:
     return _WS.sub(" ", _MILESTONE_RE.sub("", text)).strip()
 
 
+def words(text: str) -> list[str]:
+    """Milestone-stripped words of a raw section text, exactly as the engine
+    tokenizes them.
+
+    Public so other modules (archaism_pure) tokenize identically. The word
+    regex living in two places is the drift that produced the
+    `cluster_threshold=undefined` bug — one definition, one behaviour.
+    """
+    return _WORD_RE.findall(_strip_milestones(text))
+
+
+# Elision markers as these editions write them: τ’ ἐκλιποῦσι, ἀλλ’ οὐ, δ’ ὁ.
+# NOT just U+2019. Perseus' polytonic texts write the elision mark with
+# U+1FBD GREEK KORONIS in a minority of places, and missing it left a residue:
+# 34 of Thucydides' 729 `δ` tokens were still counted as a word. Koronis is
+# category Sk, so `\b\w+\b` already excludes it from the token — it only has to
+# be recognised here for the FOLLOWING-token test to fire.
+_APOSTROPHE_RE = re.compile(r"[’ʼ´`'᾽᾿΄]")
+
+
+def words_elided(text: str) -> list[tuple[str, bool]]:
+    """Words of a section text, each flagged `is_elided`.
+
+    A token is elided when an elision mark immediately FOLLOWS it: the text
+    writes elision as `τ’ ἐκλιποῦσι`, so `\\b\\w+\\b` yields `τ` and then
+    `ἐκλιποῦσι` — and `τ` is not a word, it is the tail of the elided `τε`.
+    Measured over the whole corpus, 1.64% of Thucydides' tokens and 0.81% of
+    Procopius' are such fragments (δ for δέ, ἀλλ for ἀλλά, ἐπ/ἐφ for ἐπί,
+    καθ/κατ for κατά, ...).
+
+    The mark is not always U+2019: Thucydides' text carries 151 occurrences of
+    U+1FBD GREEK KORONIS against 2401 of U+2019, and Procopius' carries none.
+    An author-specific spelling difference is exactly the kind of leak that does
+    not cancel between the two sides of a contrast, so every mark in
+    `_APOSTROPHE_RE` counts.
+
+    Harmless for text-reuse matching — both sides carry the same fragments and
+    the core/chain filters drop short ones — so `words()` is deliberately left
+    alone. It is FATAL for frequency contrast: a fragment's count is really its
+    host word's count, and because the rates DIFFER by author (1.55% vs 0.81%)
+    the bias does not cancel. `archaism_pure` drops these tokens.
+
+    Returns [(word, is_elided), ...].
+    """
+    t = _strip_milestones(text)
+    return [(m.group(0), bool(_APOSTROPHE_RE.match(t, m.end())))
+            for m in _WORD_RE.finditer(t)]
+
+
 def _units(sections: list[dict]):
     """Per section: (label, orig_words, norm_words, subs, s2w).
     orig_words:  original accented words (display + snippets, capped CAP_WORDS).
@@ -310,6 +359,209 @@ def _snippet(words, matched, context=6):
     return snippet, rng, len(idxs)
 
 
+def _core_sequence(blocks: list[dict], words: list[str]) -> tuple[str, ...]:
+    """The longest contiguous matched word run across ALL the kept blocks —
+    the pair's 'formula core'.
+
+    Deliberately not weighted by block score: the run is taken from whichever
+    block contains the longest uninterrupted match, first maximum wins (blocks
+    arrive in diagonal order, so ties resolve deterministically but not by any
+    notion of "strongest"). Formulaic reuse (a year-end formula, a battle
+    narrative, a treaty clause) makes this tuple all but identical across its
+    occurrences, which is what lets the result list collapse 20-30
+    near-identical rows into one topos.
+    """
+    best_lo = best_len = 0
+    for b in blocks:
+        run_start = 0
+        run_len = 0
+        prev = None
+        for wi, _wj in b["matches"]:
+            if prev is not None and wi == prev + 1:
+                run_len += 1
+            else:
+                run_len, run_start = 1, wi
+            if run_len > best_len:
+                best_len, best_lo = run_len, run_start
+            prev = wi
+    if not best_len:
+        return ()
+    return tuple(words[best_lo:best_lo + best_len])
+
+
+def _shingles(s: str, k: int = 4) -> frozenset:
+    """Character k-grams — a cheap proxy for edit similarity.
+
+    A string of length exactly k would yield the single k-gram `s` itself, so
+    two such strings differing in one character would share NO gram and the
+    Jaccard gate would drop a pair the edit ratio accepts ('abcd' vs 'abce':
+    ratio 0.875 but zero common 4-grams). Step down to k-1 in that case so
+    short cores can still overlap. Cores produced by `_core_sequence` are word
+    sequences and in practice always longer than k, so this only guards direct
+    callers and short inputs.
+    """
+    if len(s) < k:
+        return frozenset((s,))
+    if len(s) == k:
+        k -= 1
+    return frozenset(s[i:i + k] for i in range(len(s) - k + 1))
+
+
+def cluster_pairs(sigs: list[str], threshold: float = 0.85, min_size: int = 2,
+                  max_lev: int = 200000) -> dict:
+    """Group pairs that carry the same formulaic core into one topos.
+
+    Pure stdlib — no external clustering library, no numpy. Three stages:
+      1. pairs whose core is *verbatim* identical collapse in one dict pass.
+         Formulaic reuse is overwhelmingly of this kind, and this stage is
+         exact and complete — it cannot lose recall;
+      2. the *distinct* cores are then compared against each other rather than
+         the pairs against each other. A repeated formula makes the pair-wise
+         loop re-run the same core-vs-core test over and over: measured on a
+         3966-pair self-compare, the pair-wise loop performed 3222 Levenshtein
+         comparisons covering only 215 distinct core pairs (3007 repeats, 93%).
+         Comparing cores instead removes that redundancy at zero recall cost;
+      3. within stage 2, candidates survive a sorted-length window and a
+         4-gram Jaccard gate before the Levenshtein DP runs.
+
+    Both stage-3 gates are *heuristic*: the length window is sound, but the
+    Jaccard gate can drop a core pair whose edit ratio clears `threshold` while
+    its 4-grams diverge. Its rejections are counted in `gate_skips` so a caller
+    can see how much was filtered, and `truncated` flags the separate `max_lev`
+    cap on the DP. This function does NOT claim to compute the exact transitive
+    closure of the "ratio >= threshold" graph — it computes it over the pairs
+    the gate lets through.
+
+    How much the gate actually loses is *input-dependent*, and the one number
+    that used to stand here (a "~0.1% loss, 9x faster") was withdrawn: it
+    compared a finished run against one that had hit its own `max_lev` cap, and
+    its "unions" counter counted pair-level comparisons, not merges. What is
+    measured: on a 3966-pair self-compare at the default `max_candidates=4000`,
+    the gate loses *nothing* — it and a provably sound character-multiset-L1
+    prefilter produce identical output (56 merges, 81 clusters, 365 clustered
+    pairs), the sound one at 2.25M Levenshtein DPs against the gate's 123. On an
+    *untruncated* candidate set (8009 pairs, 4899 distinct cores) the gate was
+    measured by an adversarial reviewer to lose 32 of 596 merges (~5%), which I
+    cite rather than claim. So treat a low `gate_skips` as evidence the gate did
+    little, and a high one as a reason to re-run with the gate loosened.
+
+    Cost: the gate loop is O(U^2) in the number of *distinct* cores (U) and is
+    NOT bounded by `max_lev`, which bounds only the DP. Measured ~4x per
+    doubling of U (U=1000 ≈ 0.3s, U=4000 ≈ 4s). In the engine U <= n_pairs, and
+    `compare_iter` bounds n_pairs via `max_candidates` (default 4000); a direct
+    caller passing a much larger `sigs` should cap it themselves.
+
+    `min_size` below 2 is meaningless (a 1-member "cluster" is just a
+    singleton), so `compare_iter` clamps it to 2.
+
+    Returns {"clusters": [...], "pair_cluster": [...], "stats": {...}} where
+    each cluster is {"id", "size", "members"} with members = pair indices.
+    """
+    n = len(sigs)
+    if n == 0:
+        return {"clusters": [], "pair_cluster": [],
+                "stats": {"n_pairs": 0, "n_cores": 0, "n_clusters": 0,
+                          "n_clustered": 0, "n_singletons": 0,
+                          "gate_skips": 0, "lev_compares": 0, "truncated": False}}
+
+    # Collapse to distinct cores. `uid` maps each pair to its core's id; the
+    # union-find then runs over cores, and pair indices are folded in at the end.
+    uid_of_core: dict[str, int] = {}
+    uid = [0] * n
+    for p, s in enumerate(sigs):
+        i = uid_of_core.get(s)
+        if i is None:
+            i = uid_of_core[s] = len(uid_of_core)
+        uid[p] = i
+    cores = [None] * len(uid_of_core)
+    for s, i in uid_of_core.items():
+        cores[i] = s
+    U = len(cores)
+
+    uparent = list(range(U))
+
+    def ufind(x: int) -> int:
+        while uparent[x] != x:
+            uparent[x] = uparent[uparent[x]]
+            x = uparent[x]
+        return x
+
+    def uunion(a: int, b: int) -> None:
+        ra, rb = ufind(a), ufind(b)
+        if ra != rb:
+            uparent[max(ra, rb)] = min(ra, rb)
+
+    # stage 2 — near-duplicate cores, prefiltered
+    by_len = sorted(range(U), key=lambda i: len(cores[i]))
+    sh = [_shingles(s) for s in cores]
+    lev_compares = 0
+    gate_skips = 0
+    truncated = False
+    for a in range(U):
+        ia = by_len[a]
+        la = len(cores[ia])
+        ha = sh[ia]
+        if la < 2:
+            continue
+        for b in range(a + 1, U):
+            ib = by_len[b]
+            lb = len(cores[ib])
+            # |la-lb| alone puts the ratio out of reach, and lengths are
+            # non-decreasing here -> no further candidate can qualify either.
+            if (lb - la) / (la + lb) > 1.0 - threshold:
+                break
+            if ufind(ia) == ufind(ib):
+                continue
+            hb = sh[ib]
+            inter = len(ha & hb)
+            # 4-gram Jaccard as a cheap proxy for edit similarity. The `not
+            # inter` short-circuit is not a separate decision: inter == 0 fails
+            # the ratio test below too, it just avoids the division.
+            if not inter or 2 * inter / (len(ha) + len(hb)) < threshold * 0.5:
+                gate_skips += 1
+                continue
+            if lev_compares >= max_lev:
+                truncated = True
+                break
+            lev_compares += 1
+            if levenshtein_ratio(cores[ia], cores[ib]) >= threshold:
+                uunion(ia, ib)
+        if truncated:
+            break
+
+    # fold cores -> pairs
+    groups: dict[int, list[int]] = {}
+    for p in range(n):
+        groups.setdefault(ufind(uid[p]), []).append(p)
+
+    clusters = [{"size": len(m), "members": m}
+                for m in groups.values() if len(m) >= min_size]
+    clusters.sort(key=lambda c: (-c["size"], c["members"][0]))
+    for cid, c in enumerate(clusters):
+        c["id"] = cid
+
+    pair_cluster = [-1] * n
+    for c in clusters:
+        for i in c["members"]:
+            pair_cluster[i] = c["id"]
+
+    clustered = sum(c["size"] for c in clusters)
+    return {
+        "clusters": clusters,
+        "pair_cluster": pair_cluster,
+        "stats": {
+            "n_pairs": n,
+            "n_cores": U,
+            "n_clusters": len(clusters),
+            "n_clustered": clustered,
+            "n_singletons": n - clustered,
+            "gate_skips": gate_skips,
+            "lev_compares": lev_compares,
+            "truncated": truncated,
+        },
+    }
+
+
 def _word_ngrams(words: list[str], n: int):
     """Normalized-word n-grams (tuples) used as the candidate-generation key.
     Sparse and discriminative — this is what makes recall scale to many units."""
@@ -324,13 +576,18 @@ def compare_iter(sections1: list[dict], sections2: list[dict],
                  fuzz_threshold: float = FUZZ_THRESHOLD,
                  similarity_threshold: float | None = None,
                  min_shared: int = 3, max_candidates: int = 4000,
-                 progress_every: int = 150):
+                 progress_every: int = 150,
+                 cluster_threshold: float = 0.85, cluster_min: int = 2):
     """Streaming Flame: same two-phase algorithm as compare(), but YIELDS
     events so the UI can render incrementally instead of waiting for the whole
     job. Events (dicts):
       {"t":"meta", ...}                      once, after Phase 1 setup
       {"t":"pair", "pair":{...}}             per surviving match (best first)
       {"t":"progress","done","total","found"} periodically
+      {"t":"clusters","clusters":[...],"stats":{...}}  once, before done —
+                                             formulaic duplicates grouped into
+                                             toposz clusters (pair indices into
+                                             the order the pairs were yielded)
       {"t":"done","found","total"}           at the end
     Strongest candidates are processed first, so the best matches stream early.
     """
@@ -338,6 +595,8 @@ def compare_iter(sections1: list[dict], sections2: list[dict],
     n_out = max(0, min(2, int(n_out)))
     min_chain_words = max(1, int(min_chain_words))
     fuzz_threshold = max(0.5, min(1.0, float(fuzz_threshold)))
+    cluster_threshold = max(0.5, min(1.0, float(cluster_threshold)))
+    cluster_min = max(2, int(cluster_min))
 
     u1 = _units(sections1)
     u2 = _units(sections2)
@@ -349,6 +608,11 @@ def compare_iter(sections1: list[dict], sections2: list[dict],
         "threshold": 0.0, "used_threshold": 0.0, "auto_threshold_disabled": True,
         "ngram": ngram, "n_out": n_out, "min_chain_words": min_chain_words,
         "fuzz_threshold": round(fuzz_threshold, 4),
+        # Report the *clamped* clustering params, not what the caller asked for:
+        # the export header reads these back, and a hand-edited URL (or a stale
+        # cached page) can request a value outside the range the engine honours.
+        "cluster_threshold": round(cluster_threshold, 4),
+        "cluster_min": cluster_min,
         "mode": "two-phase (inverted n-gram index -> TF-IDF + Levenshtein word-block, streaming)",
     }
     if not n1 or not n2:
@@ -419,6 +683,7 @@ def compare_iter(sections1: list[dict], sections2: list[dict],
 
     total = len(chosen)
     found = 0
+    sigs: list[str] = []
     for idx, (score, i, j) in enumerate(chosen):
         label_i, orig_i, norm_i, _, _ = u1[i]
         label_j, orig_j, norm_j, _, _ = u2[j]
@@ -431,6 +696,9 @@ def compare_iter(sections1: list[dict], sections2: list[dict],
             snip_j, rng_j, cnt_j = _snippet(orig_j, matched_j)
             chain_len = max((b["n"] for b in kept), default=0)
             found += 1
+            # Signature for topos clustering: the normalized core (stable across
+            # inflected variants) plus an accented preview for the cluster head.
+            sigs.append(" ".join(_core_sequence(kept, norm_i)))
             yield {"t": "pair", "pair": {
                 "score": round(score, 4), "i": i, "j": j,
                 "label_i": label_i, "label_j": label_j,
@@ -442,9 +710,19 @@ def compare_iter(sections1: list[dict], sections2: list[dict],
                 "word_range_i": rng_i, "word_range_j": rng_j,
                 "chain_len": chain_len,
                 "snippet_i": snip_i, "snippet_j": snip_j,
+                "core_text": " ".join(_core_sequence(kept, orig_i)[:24]),
             }}
         if (idx + 1) % max(1, progress_every) == 0:
             yield {"t": "progress", "done": idx + 1, "total": total, "found": found}
+    # Topos clustering runs once every pair is known — it is a global grouping,
+    # so it cannot be emitted incrementally. Clusters reference pairs by their
+    # index in the order they were yielded above, which is also the order the
+    # client accumulates them in. Announce it: pairing is done but this is not
+    # instant on a large result set, and a silent pause reads as a hang.
+    yield {"t": "phase", "phase": "clustering", "n_pairs": len(sigs)}
+    grouped = cluster_pairs(sigs, threshold=cluster_threshold, min_size=cluster_min)
+    yield {"t": "clusters", "clusters": grouped["clusters"],
+           "stats": grouped["stats"]}
     yield {"t": "done", "found": found, "total": total}
 
 
@@ -455,12 +733,24 @@ def compare(sections1: list[dict], sections2: list[dict], **kw) -> dict:
     kw.pop("progress_every", None)
     meta = {}
     pairs = []
+    clusters, cstats = [], {}
     for ev in compare_iter(sections1, sections2, progress_every=10**9, **kw):
         t = ev.get("t")
         if t == "meta":
             meta = ev
         elif t == "pair":
             pairs.append(ev["pair"])
+        elif t == "clusters":
+            clusters, cstats = ev["clusters"], ev["stats"]
+    # Pairs are re-sorted for display, so remap cluster members from yield order
+    # to display order — otherwise the indices would point at the wrong rows.
+    order = sorted(range(len(pairs)), key=lambda k: pairs[k]["chain_len"], reverse=True)
+    rank = {old: new for new, old in enumerate(order)}
+    for c in clusters:
+        c["members"] = sorted(rank[m] for m in c["members"])
+    clusters.sort(key=lambda c: (-c["size"], c["members"][0]))
+    for cid, c in enumerate(clusters):
+        c["id"] = cid
     pairs.sort(key=lambda p: p["chain_len"], reverse=True)
     return {
         "threshold": meta.get("threshold", 0.0),
@@ -475,6 +765,8 @@ def compare(sections1: list[dict], sections2: list[dict], **kw) -> dict:
         "fuzz_threshold": meta.get("fuzz_threshold", None),
         "vocab_size": meta.get("vocab_size", 0),
         "mode": meta.get("mode", ""),
+        "clusters": clusters,
+        "cluster_stats": cstats,
         "pairs": pairs,
     }
 

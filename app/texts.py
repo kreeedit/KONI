@@ -283,11 +283,19 @@ def _clean_text(t: str) -> str:
     return re.sub(r"\s+", " ", _MILESTONE_RE.sub("", t)).strip()
 
 
-def section_texts(aid: str, wid: str) -> list[dict] | None:
+def section_texts(aid: str, wid: str, window: bool = True) -> list[dict] | None:
     """Comparison units of a work as [{label, text}] for the Flame text-reuse
     engine. Now emits FINE citation-level units (deepest TEI textpart), not
     whole books, and windows any oversized leaf to <= MAX_UNIT_WORDS so flat /
-    verse texts also stay small. Returns None if the work is not readable."""
+    verse texts also stay small. Returns None if the work is not readable.
+
+    `window=False` skips `_window_units` and returns each leaf unit whole.
+    The windows OVERLAP by UNIT_OVERLAP words (a formula on a boundary must
+    survive), so counting words over the windowed output double-counts every
+    boundary — by a fraction that depends on each unit's length, which means
+    it does NOT cancel between two works. Anything that measures frequency
+    rather than local matching (see archaism_pure) must pass window=False.
+    """
     if not _resolve(aid, wid):
         return None
     raw: list[dict] = []
@@ -324,7 +332,7 @@ def section_texts(aid: str, wid: str) -> list[dict] | None:
                 raw.append({"label": s["label"],
                             "text": _clean_text(
                                 " ".join(b.get("text", "") for b in sec["blocks"]))})
-    return _window_units(raw)
+    return _window_units(raw) if window else raw
 
 
 # ---- comparison-unit windowing (keeps each Flame unit small & local) -------
